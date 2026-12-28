@@ -1,0 +1,14 @@
+{
+  "name": "api-autenticacao-jwt",
+  "version": "1.0.0",
+  "description": "API de autenticação com JWT em Node.js puro: cadastro, login e rota protegida, sem dependências externas",
+  "main": "src/server.js",
+  "scripts": {
+    "start": "node src/server.js",
+    "test": "node --test"
+  },
+  "keywords": ["nodejs", "jwt", "autenticacao", "api-rest", "seguranca"],
+  "author": "Paulo Geovany da Silva Júnior",
+  "license": "MIT",
+  "engines": { "node": ">=18" }
+}
