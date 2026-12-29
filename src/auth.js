@@ -63,4 +63,72 @@ function verificarToken(token, segredo) {
   return payload;
 }
 
-module.exports = { hashSenha, verificarSenha, gerarToken, verificarToken };
+/**
+ * Limitador de tentativas de login (proteção contra força bruta).
+ *
+ * Guarda os instantes das tentativas falhas recentes de cada chave
+ * (ex.: "email:alguem@exemplo.com" e "ip:203.0.113.10"). Se uma chave
+ * acumular `maxTentativas` falhas dentro da janela deslizante de
+ * `janelaMs`, novas tentativas são bloqueadas até a falha mais antiga
+ * sair da janela. Tentativas bloqueadas NÃO são registradas, para o
+ * bloqueio não se estender indefinidamente. Um login com sucesso zera
+ * o contador das chaves envolvidas.
+ *
+ * `agora` é injetável para os testes controlarem o relógio sem esperar
+ * o tempo real passar. O estado fica em memória: reiniciar o servidor
+ * zera os contadores e, com várias instâncias, seria preciso um
+ * armazenamento compartilhado (ex.: Redis ou banco de dados).
+ */
+function criarLimitadorLogin({ maxTentativas = 5, janelaMs = 15 * 60 * 1000, agora = () => Date.now() } = {}) {
+  const limite = Math.max(1, Math.floor(maxTentativas) || 1);
+  const janela = Math.max(1, Math.floor(janelaMs) || 1);
+  const falhas = new Map(); // chave -> instantes (ms) das falhas recentes
+
+  // Remove as falhas que já saíram da janela e devolve as que restam.
+  function recentes(chave, instante) {
+    const dentroDaJanela = (falhas.get(chave) || []).filter((t) => t > instante - janela);
+    if (dentroDaJanela.length === 0) falhas.delete(chave);
+    else falhas.set(chave, dentroDaJanela);
+    return dentroDaJanela;
+  }
+
+  function chavesValidas(chaves) {
+    return [...new Set((chaves || []).filter(Boolean))];
+  }
+
+  return {
+    /**
+     * Diz se alguma das chaves já atingiu o limite. Quando bloqueado,
+     * `retryAfterSegundos` é o tempo até a falha mais antiga sair da
+     * janela (o maior entre as chaves bloqueadas).
+     */
+    verificar(chaves) {
+      const instante = agora();
+      let retryAfterSegundos = 0;
+      for (const chave of chavesValidas(chaves)) {
+        const tentativas = recentes(chave, instante);
+        if (tentativas.length >= limite) {
+          const esperaMs = tentativas[0] + janela - instante;
+          retryAfterSegundos = Math.max(retryAfterSegundos, Math.ceil(esperaMs / 1000));
+        }
+      }
+      return { bloqueado: retryAfterSegundos > 0, retryAfterSegundos };
+    },
+
+    registrarFalha(chaves) {
+      const instante = agora();
+      for (const chave of chavesValidas(chaves)) {
+        const tentativas = recentes(chave, instante);
+        tentativas.push(instante);
+        falhas.set(chave, tentativas);
+      }
+    },
+
+    /** Login com sucesso zera o contador das chaves envolvidas. */
+    registrarSucesso(chaves) {
+      for (const chave of chavesValidas(chaves)) falhas.delete(chave);
+    },
+  };
+}
+
+module.exports = { hashSenha, verificarSenha, gerarToken, verificarToken, criarLimitadorLogin };

@@ -2,7 +2,7 @@
 
 const http = require('node:http');
 const crypto = require('node:crypto');
-const { hashSenha, verificarSenha, gerarToken, verificarToken } = require('./auth');
+const { hashSenha, verificarSenha, gerarToken, verificarToken, criarLimitadorLogin } = require('./auth');
 
 const SEGREDO = process.env.JWT_SECRET || 'segredo-de-desenvolvimento-troque-em-producao';
 
@@ -10,9 +10,17 @@ const SEGREDO = process.env.JWT_SECRET || 'segredo-de-desenvolvimento-troque-em-
 // Em produção, troque por um banco de dados.
 const usuarios = new Map(); // email -> { id, nome, email, senhaHash }
 
-function responder(res, status, dados) {
-  res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' });
+function responder(res, status, dados, cabecalhosExtras = {}) {
+  res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', ...cabecalhosExtras });
   res.end(JSON.stringify(dados));
+}
+
+// Lê um inteiro positivo de variável de ambiente; valor ausente ou
+// inválido cai no padrão, para uma configuração errada não desligar
+// a proteção contra força bruta.
+function inteiroPositivo(valor, padrao) {
+  const numero = Number.parseInt(valor, 10);
+  return Number.isInteger(numero) && numero > 0 ? numero : padrao;
 }
 
 function lerCorpo(req) {
@@ -61,14 +69,40 @@ async function cadastrar(req, res) {
   return responder(res, 201, { id: usuario.id, nome: usuario.nome, email: usuario.email });
 }
 
-async function entrar(req, res) {
+async function entrar(req, res, limitador) {
   const { email, senha } = await lerCorpo(req);
-  const usuario = email ? usuarios.get(String(email).toLowerCase()) : undefined;
+  const emailNormalizado = typeof email === 'string' ? email.trim().toLowerCase() : '';
+  const chaveEmail = emailNormalizado ? `email:${emailNormalizado}` : null;
+  const chaveIp = `ip:${req.socket.remoteAddress || 'desconhecido'}`;
+  const chaves = [chaveEmail, chaveIp];
+
+  // Proteção contra força bruta: conta falhas por e-mail e por IP.
+  // E-mails inexistentes também contam e também são bloqueados, para
+  // a resposta não revelar quais e-mails estão cadastrados.
+  const { bloqueado, retryAfterSegundos } = limitador.verificar(chaves);
+  if (bloqueado) {
+    const espera = retryAfterSegundos >= 60
+      ? `${Math.ceil(retryAfterSegundos / 60)} minuto(s)`
+      : `${retryAfterSegundos} segundo(s)`;
+    return responder(
+      res,
+      429,
+      {
+        erro: `Muitas tentativas de login. Tente novamente em ${espera}.`,
+        tenteNovamenteEmSegundos: retryAfterSegundos,
+      },
+      { 'Retry-After': String(retryAfterSegundos) },
+    );
+  }
+
+  const usuario = emailNormalizado ? usuarios.get(emailNormalizado) : undefined;
   // Mesma resposta para e-mail inexistente e senha errada:
   // não revela quais e-mails estão cadastrados.
   if (!usuario || !senha || !verificarSenha(String(senha), usuario.senhaHash)) {
+    limitador.registrarFalha(chaves);
     return responder(res, 401, { erro: 'E-mail ou senha inválidos.' });
   }
+  limitador.registrarSucesso(chaves);
   const token = gerarToken({ sub: usuario.id, nome: usuario.nome }, SEGREDO);
   return responder(res, 200, { token, expiraEmSegundos: 3600 });
 }
@@ -85,12 +119,22 @@ function perfil(req, res) {
   return responder(res, 200, { id: usuario.id, nome: usuario.nome, email: usuario.email });
 }
 
-function criarServidor() {
+/**
+ * `opcoes.limitadorLogin` permite injetar um limitador nos testes
+ * (ex.: com relógio falso). Sem ele, o limite vem das variáveis de
+ * ambiente LOGIN_MAX_TENTATIVAS (padrão 5) e LOGIN_JANELA_MINUTOS
+ * (padrão 15).
+ */
+function criarServidor(opcoes = {}) {
+  const limitador = opcoes.limitadorLogin || criarLimitadorLogin({
+    maxTentativas: inteiroPositivo(process.env.LOGIN_MAX_TENTATIVAS, 5),
+    janelaMs: inteiroPositivo(process.env.LOGIN_JANELA_MINUTOS, 15) * 60 * 1000,
+  });
   return http.createServer(async (req, res) => {
     try {
       const rota = `${req.method} ${req.url.split('?')[0]}`;
       if (rota === 'POST /cadastro') return await cadastrar(req, res);
-      if (rota === 'POST /login') return await entrar(req, res);
+      if (rota === 'POST /login') return await entrar(req, res, limitador);
       if (rota === 'GET /perfil') return perfil(req, res);
       if (rota === 'GET /') {
         return responder(res, 200, {
