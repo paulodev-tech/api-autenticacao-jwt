@@ -16,6 +16,7 @@ API de cadastro e login em **Node.js puro, sem nenhuma dependência externa** �
 - **Comparação em tempo constante** (`crypto.timingSafeEqual`) na senha e na assinatura do token, para não vazar informação pelo tempo de resposta.
 - **Token JWT (HS256)** assinado com HMAC-SHA256, com `iat` e `exp`; token adulterado, com segredo errado ou expirado é recusado.
 - **Login não revela cadastro**: e-mail inexistente e senha errada retornam o mesmo erro 401.
+- **Proteção contra força bruta no login**: após 5 tentativas falhas dentro de 15 minutos (contando por e-mail e por IP), novas tentativas retornam **429** com header `Retry-After` indicando quantos segundos esperar. E-mails inexistentes também contam e são bloqueados, para o bloqueio não revelar quais e-mails estão cadastrados. Um login com sucesso zera o contador, e tentativas já bloqueadas não estendem o bloqueio.
 - O hash da senha nunca aparece em nenhuma resposta da API.
 
 ## Como rodar
@@ -31,6 +32,17 @@ Em produção, defina o segredo do token por variável de ambiente:
 
 ```bash
 JWT_SECRET=um-segredo-longo-e-aleatorio npm start
+```
+
+O limite de tentativas de login também é configurável por variável de ambiente (valores inválidos caem no padrão, para a proteção nunca ficar desligada por engano):
+
+| Variável | Padrão | Significado |
+| --- | --- | --- |
+| `LOGIN_MAX_TENTATIVAS` | `5` | Falhas permitidas dentro da janela antes do bloqueio (429) |
+| `LOGIN_JANELA_MINUTOS` | `15` | Tamanho da janela deslizante, em minutos |
+
+```bash
+LOGIN_MAX_TENTATIVAS=5 LOGIN_JANELA_MINUTOS=15 npm start
 ```
 
 ## Testando na mão
@@ -53,15 +65,16 @@ curl http://localhost:3000/perfil -H 'Authorization: Bearer COLE_O_TOKEN_AQUI'
 ## Limitações (de propósito, para estudo)
 
 - Usuários ficam **em memória**: reiniciar o servidor apaga as contas. O próximo passo natural é trocar o `Map` por um banco de dados (SQLite/Postgres) sem mudar as rotas.
-- Sem refresh token, recuperação de senha ou limite de tentativas de login — são as evoluções seguintes.
+- O contador de tentativas de login também fica em memória: reiniciar o servidor zera os bloqueios e, com várias instâncias rodando, cada uma contaria separado — em produção, o passo seguinte é um armazenamento compartilhado (ex.: Redis).
+- Sem refresh token ou recuperação de senha — são as evoluções seguintes.
 
 ## Estrutura
 
 ```
-src/auth.js     hash de senha (scrypt) e geração/verificação do JWT
-src/app.js      rotas HTTP: cadastro, login e perfil protegido
+src/auth.js     hash de senha (scrypt), geração/verificação do JWT e limitador de tentativas de login
+src/app.js      rotas HTTP: cadastro, login (com limite de tentativas) e perfil protegido
 src/server.js   ponto de entrada (porta via variável PORT)
-test/auth.test.js  testes de senha, token e do fluxo completo da API
+test/auth.test.js  testes de senha, token, limitador e do fluxo completo da API
 ```
 
 Feito por [Paulo Geovany da Silva Júnior](https://github.com/paulodev-tech).
