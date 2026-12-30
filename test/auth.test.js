@@ -2,7 +2,14 @@
 
 const { test, before, after } = require('node:test');
 const assert = require('node:assert/strict');
-const { hashSenha, verificarSenha, gerarToken, verificarToken, criarLimitadorLogin } = require('../src/auth');
+const {
+  hashSenha,
+  verificarSenha,
+  gerarToken,
+  verificarToken,
+  criarLimitadorLogin,
+  criarRevogadorTokens,
+} = require('../src/auth');
 const { criarServidor } = require('../src/app');
 
 test('senha certa confere e senha errada não', () => {
@@ -219,4 +226,69 @@ test('sucesso no login zera o contador e a expiração da janela libera o acesso
     agoraMs += 60_001;
     assert.equal((await acertar()).status, 200, 'janela expirada libera o login');
   });
+});
+
+// Logout / revogação de token
+test('cada token gerado tem um jti único', () => {
+  const a = verificarToken(gerarToken({ sub: '123' }, 'chave-de-teste'), 'chave-de-teste');
+  const b = verificarToken(gerarToken({ sub: '123' }, 'chave-de-teste'), 'chave-de-teste');
+  assert.ok(a.jti, 'token carrega jti');
+  assert.notEqual(a.jti, b.jti, 'dois logins do mesmo usuário geram tokens distinguíveis');
+});
+
+test('revogador bloqueia o jti revogado e esquece após o token expirar', () => {
+  let agoraMs = 0;
+  const revogador = criarRevogadorTokens({ agora: () => agoraMs });
+
+  assert.equal(revogador.revogar('token-a', 100), true); // expira em t=100s
+  assert.equal(revogador.estaRevogado('token-a'), true);
+  assert.equal(revogador.estaRevogado('token-b'), false, 'outro token não é afetado');
+  assert.equal(revogador.estaRevogado(undefined), false);
+  assert.equal(revogador.tamanho(), 1);
+
+  // Token já expirado não precisa de revogação: nada é guardado.
+  assert.equal(revogador.revogar('token-velho', -10), false);
+  assert.equal(revogador.tamanho(), 1);
+
+  agoraMs = 101_000; // passou do exp: a entrada é descartada
+  assert.equal(revogador.estaRevogado('token-a'), false);
+  assert.equal(revogador.tamanho(), 0, 'lista de revogados não cresce sem limite');
+});
+
+test('logout revoga o token na hora e um novo login volta a funcionar', async () => {
+  await post('/cadastro', { nome: 'Duda', email: 'duda@exemplo.com', senha: 'exemplo-forte-123' });
+  const login = await post('/login', { email: 'duda@exemplo.com', senha: 'exemplo-forte-123' });
+  assert.equal(login.status, 200);
+  const cabecalho = { Authorization: `Bearer ${login.dados.token}` };
+
+  const antes = await fetch(`${base}/perfil`, { headers: cabecalho });
+  assert.equal(antes.status, 200, 'token válido antes do logout');
+
+  const logout = await fetch(`${base}/logout`, { method: 'POST', headers: cabecalho });
+  assert.equal(logout.status, 200);
+
+  const depois = await fetch(`${base}/perfil`, { headers: cabecalho });
+  assert.equal(depois.status, 401, 'mesmo token, ainda sem expirar, é recusado após o logout');
+
+  const logoutDeNovo = await fetch(`${base}/logout`, { method: 'POST', headers: cabecalho });
+  assert.equal(logoutDeNovo.status, 401, 'token revogado não faz logout de novo');
+
+  const novoLogin = await post('/login', { email: 'duda@exemplo.com', senha: 'exemplo-forte-123' });
+  assert.equal(novoLogin.status, 200);
+  assert.notEqual(novoLogin.dados.token, login.dados.token);
+  const perfilNovo = await fetch(`${base}/perfil`, {
+    headers: { Authorization: `Bearer ${novoLogin.dados.token}` },
+  });
+  assert.equal(perfilNovo.status, 200, 'token do novo login funciona normalmente');
+});
+
+test('logout sem token ou com token inválido retorna 401', async () => {
+  const semToken = await fetch(`${base}/logout`, { method: 'POST' });
+  assert.equal(semToken.status, 401);
+
+  const invalido = await fetch(`${base}/logout`, {
+    method: 'POST',
+    headers: { Authorization: 'Bearer nao-e-um-token' },
+  });
+  assert.equal(invalido.status, 401);
 });
