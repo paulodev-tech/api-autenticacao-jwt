@@ -8,6 +8,7 @@ API de cadastro e login em **Node.js puro, sem nenhuma dependência externa** �
 | --- | --- |
 | `POST /cadastro` | Cria conta com nome, e-mail e senha (mínimo 8 caracteres) |
 | `POST /login` | Confere e-mail/senha e devolve um token JWT válido por 1 hora |
+| `POST /logout` | Revoga o token apresentado: ele deixa de ser aceito na hora, mesmo sem ter expirado |
 | `GET /perfil` | Rota protegida: só responde com `Authorization: Bearer <token>` válido |
 
 ## Decisões de segurança
@@ -17,6 +18,7 @@ API de cadastro e login em **Node.js puro, sem nenhuma dependência externa** �
 - **Token JWT (HS256)** assinado com HMAC-SHA256, com `iat` e `exp`; token adulterado, com segredo errado ou expirado é recusado.
 - **Login não revela cadastro**: e-mail inexistente e senha errada retornam o mesmo erro 401.
 - **Proteção contra força bruta no login**: após 5 tentativas falhas dentro de 15 minutos (contando por e-mail e por IP), novas tentativas retornam **429** com header `Retry-After` indicando quantos segundos esperar. E-mails inexistentes também contam e são bloqueados, para o bloqueio não revelar quais e-mails estão cadastrados. Um login com sucesso zera o contador, e tentativas já bloqueadas não estendem o bloqueio.
+- **Logout revoga o token de verdade**: cada token carrega um `jti` único; no logout, esse `jti` entra numa lista de revogados e o token passa a ser recusado imediatamente, sem esperar a expiração de 1 hora. A entrada é descartada quando o token expiraria de qualquer forma, então a lista não cresce sem limite. Um novo login gera outro token, que funciona normalmente.
 - O hash da senha nunca aparece em nenhuma resposta da API.
 
 ## Como rodar
@@ -60,21 +62,24 @@ curl -X POST http://localhost:3000/login \
 
 # 3. Acessa a rota protegida
 curl http://localhost:3000/perfil -H 'Authorization: Bearer COLE_O_TOKEN_AQUI'
+
+# 4. Faz logout: o token é revogado e o passo 3 passa a retornar 401
+curl -X POST http://localhost:3000/logout -H 'Authorization: Bearer SEU_TOKEN'
 ```
 
 ## Limitações (de propósito, para estudo)
 
 - Usuários ficam **em memória**: reiniciar o servidor apaga as contas. O próximo passo natural é trocar o `Map` por um banco de dados (SQLite/Postgres) sem mudar as rotas.
-- O contador de tentativas de login também fica em memória: reiniciar o servidor zera os bloqueios e, com várias instâncias rodando, cada uma contaria separado — em produção, o passo seguinte é um armazenamento compartilhado (ex.: Redis).
+- O contador de tentativas de login e a lista de tokens revogados também ficam em memória: reiniciar o servidor zera os bloqueios e esquece as revogações (um token revogado voltaria a valer até expirar) e, com várias instâncias rodando, cada uma contaria separado — em produção, o passo seguinte é um armazenamento compartilhado (ex.: Redis).
 - Sem refresh token ou recuperação de senha — são as evoluções seguintes.
 
 ## Estrutura
 
 ```
-src/auth.js     hash de senha (scrypt), geração/verificação do JWT e limitador de tentativas de login
-src/app.js      rotas HTTP: cadastro, login (com limite de tentativas) e perfil protegido
+src/auth.js     hash de senha (scrypt), geração/verificação do JWT, limitador de tentativas de login e revogador de tokens
+src/app.js      rotas HTTP: cadastro, login (com limite de tentativas), logout (revoga o token) e perfil protegido
 src/server.js   ponto de entrada (porta via variável PORT)
-test/auth.test.js  testes de senha, token, limitador e do fluxo completo da API
+test/auth.test.js  testes de senha, token, limitador, revogação e do fluxo completo da API
 ```
 
 Feito por [Paulo Geovany da Silva Júnior](https://github.com/paulodev-tech).
