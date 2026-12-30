@@ -2,7 +2,14 @@
 
 const http = require('node:http');
 const crypto = require('node:crypto');
-const { hashSenha, verificarSenha, gerarToken, verificarToken, criarLimitadorLogin } = require('./auth');
+const {
+  hashSenha,
+  verificarSenha,
+  gerarToken,
+  verificarToken,
+  criarLimitadorLogin,
+  criarRevogadorTokens,
+} = require('./auth');
 
 const SEGREDO = process.env.JWT_SECRET || 'segredo-de-desenvolvimento-troque-em-producao';
 
@@ -107,39 +114,75 @@ async function entrar(req, res, limitador) {
   return responder(res, 200, { token, expiraEmSegundos: 3600 });
 }
 
-function perfil(req, res) {
+/**
+ * Autentica pelo header Authorization. Retorna { usuario, payload }
+ * ou null se o token estiver ausente, inválido, expirado, revogado
+ * (logout) ou apontar para um usuário que não existe mais.
+ */
+function autenticar(req, revogador) {
   const cabecalho = req.headers.authorization || '';
   const token = cabecalho.startsWith('Bearer ') ? cabecalho.slice(7) : null;
   const payload = token ? verificarToken(token, SEGREDO) : null;
-  if (!payload) {
-    return responder(res, 401, { erro: 'Token ausente, inválido ou expirado.' });
-  }
+  if (!payload || revogador.estaRevogado(payload.jti)) return null;
   const usuario = [...usuarios.values()].find((u) => u.id === payload.sub);
-  if (!usuario) return responder(res, 401, { erro: 'Usuário do token não existe mais.' });
+  return usuario ? { usuario, payload } : null;
+}
+
+function perfil(req, res, revogador) {
+  const autenticacao = autenticar(req, revogador);
+  if (!autenticacao) {
+    return responder(res, 401, { erro: 'Token ausente, inválido, expirado ou revogado.' });
+  }
+  const { usuario } = autenticacao;
   return responder(res, 200, { id: usuario.id, nome: usuario.nome, email: usuario.email });
+}
+
+/**
+ * Logout: revoga o token apresentado, que deixa de ser aceito na hora,
+ * mesmo sem ter expirado. Um novo login gera outro token (outro jti),
+ * que funciona normalmente.
+ */
+function sair(req, res, revogador) {
+  const autenticacao = autenticar(req, revogador);
+  if (!autenticacao) {
+    return responder(res, 401, { erro: 'Token ausente, inválido, expirado ou revogado.' });
+  }
+  const { payload } = autenticacao;
+  if (!payload.jti) {
+    return responder(res, 400, { erro: 'Token sem identificador (jti) não pode ser revogado.' });
+  }
+  revogador.revogar(payload.jti, payload.exp);
+  return responder(res, 200, { mensagem: 'Logout realizado. O token foi revogado.' });
 }
 
 /**
  * `opcoes.limitadorLogin` permite injetar um limitador nos testes
  * (ex.: com relógio falso). Sem ele, o limite vem das variáveis de
  * ambiente LOGIN_MAX_TENTATIVAS (padrão 5) e LOGIN_JANELA_MINUTOS
- * (padrão 15).
+ * (padrão 15). `opcoes.revogadorTokens` injeta o revogador do logout.
  */
 function criarServidor(opcoes = {}) {
   const limitador = opcoes.limitadorLogin || criarLimitadorLogin({
     maxTentativas: inteiroPositivo(process.env.LOGIN_MAX_TENTATIVAS, 5),
     janelaMs: inteiroPositivo(process.env.LOGIN_JANELA_MINUTOS, 15) * 60 * 1000,
   });
+  const revogador = opcoes.revogadorTokens || criarRevogadorTokens();
   return http.createServer(async (req, res) => {
     try {
       const rota = `${req.method} ${req.url.split('?')[0]}`;
       if (rota === 'POST /cadastro') return await cadastrar(req, res);
       if (rota === 'POST /login') return await entrar(req, res, limitador);
-      if (rota === 'GET /perfil') return perfil(req, res);
+      if (rota === 'POST /logout') return sair(req, res, revogador);
+      if (rota === 'GET /perfil') return perfil(req, res, revogador);
       if (rota === 'GET /') {
         return responder(res, 200, {
           servico: 'api-autenticacao-jwt',
-          rotas: ['POST /cadastro', 'POST /login', 'GET /perfil (Bearer token)'],
+          rotas: [
+            'POST /cadastro',
+            'POST /login',
+            'POST /logout (Bearer token)',
+            'GET /perfil (Bearer token)',
+          ],
         });
       }
       return responder(res, 404, { erro: 'Rota não encontrada.' });

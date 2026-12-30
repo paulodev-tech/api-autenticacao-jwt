@@ -6,6 +6,8 @@ const crypto = require('node:crypto');
  * Autenticação sem dependências externas:
  * - Senha guardada com scrypt + salt aleatório (nunca em texto puro).
  * - Token no formato JWT (HS256), assinado com HMAC-SHA256 e com expiração.
+ * - Cada token carrega um `jti` único, que permite revogá-lo no logout
+ *   antes de ele expirar (ver criarRevogadorTokens).
  */
 
 function hashSenha(senha) {
@@ -35,7 +37,8 @@ function gerarToken(payload, segredo, expiraEmSegundos = 3600) {
   const cabecalho = base64url(JSON.stringify({ alg: 'HS256', typ: 'JWT' }));
   const agora = Math.floor(Date.now() / 1000);
   const corpo = base64url(
-    JSON.stringify({ ...payload, iat: agora, exp: agora + expiraEmSegundos }),
+    // jti: identificador único do token, usado para revogá-lo no logout.
+    JSON.stringify({ jti: crypto.randomUUID(), ...payload, iat: agora, exp: agora + expiraEmSegundos }),
   );
   const assinatura = assinar(`${cabecalho}.${corpo}`, segredo);
   return `${cabecalho}.${corpo}.${assinatura}`;
@@ -131,4 +134,61 @@ function criarLimitadorLogin({ maxTentativas = 5, janelaMs = 15 * 60 * 1000, ago
   };
 }
 
-module.exports = { hashSenha, verificarSenha, gerarToken, verificarToken, criarLimitadorLogin };
+/**
+ * Revogador de tokens (logout de verdade).
+ *
+ * JWT é stateless: sem isto, um token continua válido até expirar,
+ * mesmo depois do logout. O revogador guarda o `jti` dos tokens
+ * revogados até o `exp` deles; depois disso o próprio token já seria
+ * recusado por expiração, então a entrada é descartada e a lista não
+ * cresce sem limite. Revogar um token já expirado não guarda nada.
+ *
+ * `agora` é injetável para os testes controlarem o relógio. O estado
+ * fica em memória: reiniciar o servidor esquece as revogações e, com
+ * várias instâncias, seria preciso um armazenamento compartilhado
+ * (ex.: Redis ou banco de dados).
+ */
+function criarRevogadorTokens({ agora = () => Date.now() } = {}) {
+  const revogados = new Map(); // jti -> exp (segundos desde a época)
+
+  // verificarToken aceita o token enquanto exp >= agora; só descarta
+  // a revogação quando o token já seria recusado por expiração.
+  function limparExpirados() {
+    const agoraSegundos = Math.floor(agora() / 1000);
+    for (const [jti, exp] of revogados) {
+      if (exp < agoraSegundos) revogados.delete(jti);
+    }
+  }
+
+  return {
+    /** Revoga o token de `jti` até ele expirar. Retorna se guardou. */
+    revogar(jti, exp) {
+      if (!jti || !exp) return false;
+      limparExpirados();
+      if (exp < Math.floor(agora() / 1000)) return false; // já expirado: nada a revogar
+      revogados.set(jti, exp);
+      return true;
+    },
+
+    estaRevogado(jti) {
+      if (!jti) return false;
+      limparExpirados();
+      return revogados.has(jti);
+    },
+
+    /** Quantas revogações ainda estão valendo (útil em testes/monitoramento). */
+    tamanho() {
+      limparExpirados();
+      return revogados.size;
+    },
+  };
+}
+
+module.exports = {
+  hashSenha,
+  verificarSenha,
+  gerarToken,
+  verificarToken,
+  criarLimitadorLogin,
+  criarRevogadorTokens,
+};
