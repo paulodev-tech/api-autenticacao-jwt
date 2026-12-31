@@ -15,7 +15,7 @@ const SEGREDO = process.env.JWT_SECRET || 'segredo-de-desenvolvimento-troque-em-
 
 // Usuários em memória: suficiente para demonstrar o fluxo.
 // Em produção, troque por um banco de dados.
-const usuarios = new Map(); // email -> { id, nome, email, senhaHash }
+const usuarios = new Map(); // email -> { id, nome, email, senhaHash, versaoToken }
 
 function responder(res, status, dados, cabecalhosExtras = {}) {
   res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', ...cabecalhosExtras });
@@ -71,6 +71,10 @@ async function cadastrar(req, res) {
     nome: nome.trim(),
     email: chave,
     senhaHash: hashSenha(senha),
+    // Versão que vai dentro de cada token emitido. Trocar a senha
+    // incrementa a versão e, com isso, revoga todos os tokens
+    // emitidos antes da troca (ver alterarSenha/autenticar).
+    versaoToken: 1,
   };
   usuarios.set(chave, usuario);
   return responder(res, 201, { id: usuario.id, nome: usuario.nome, email: usuario.email });
@@ -110,14 +114,18 @@ async function entrar(req, res, limitador) {
     return responder(res, 401, { erro: 'E-mail ou senha inválidos.' });
   }
   limitador.registrarSucesso(chaves);
-  const token = gerarToken({ sub: usuario.id, nome: usuario.nome }, SEGREDO);
+  const token = gerarToken(
+    { sub: usuario.id, nome: usuario.nome, versao: usuario.versaoToken },
+    SEGREDO,
+  );
   return responder(res, 200, { token, expiraEmSegundos: 3600 });
 }
 
 /**
  * Autentica pelo header Authorization. Retorna { usuario, payload }
  * ou null se o token estiver ausente, inválido, expirado, revogado
- * (logout) ou apontar para um usuário que não existe mais.
+ * (logout), emitido antes da última troca de senha (versão antiga)
+ * ou apontar para um usuário que não existe mais.
  */
 function autenticar(req, revogador) {
   const cabecalho = req.headers.authorization || '';
@@ -125,7 +133,8 @@ function autenticar(req, revogador) {
   const payload = token ? verificarToken(token, SEGREDO) : null;
   if (!payload || revogador.estaRevogado(payload.jti)) return null;
   const usuario = [...usuarios.values()].find((u) => u.id === payload.sub);
-  return usuario ? { usuario, payload } : null;
+  if (!usuario || payload.versao !== usuario.versaoToken) return null;
+  return { usuario, payload };
 }
 
 function perfil(req, res, revogador) {
@@ -156,6 +165,50 @@ function sair(req, res, revogador) {
 }
 
 /**
+ * Troca de senha autenticada: exige token válido E a senha atual
+ * correta (um token roubado, sozinho, não troca a senha). A nova
+ * senha segue a mesma regra do cadastro (mínimo 8 caracteres) e
+ * precisa ser diferente da atual.
+ *
+ * Ao trocar, a versão do usuário incrementa: todos os tokens
+ * emitidos antes da troca — inclusive o usado nesta requisição e
+ * os de outros dispositivos — deixam de ser aceitos na hora, sem
+ * precisar guardar cada `jti`. A resposta traz um token novo (já na
+ * versão nova) para a sessão atual continuar logada; nos outros
+ * dispositivos é preciso logar de novo, já com a senha nova.
+ */
+async function alterarSenha(req, res, revogador) {
+  const autenticacao = autenticar(req, revogador);
+  if (!autenticacao) {
+    return responder(res, 401, { erro: 'Token ausente, inválido, expirado ou revogado.' });
+  }
+  const { usuario } = autenticacao;
+  const { senhaAtual, novaSenha } = await lerCorpo(req);
+
+  if (!senhaAtual || typeof senhaAtual !== 'string' || !verificarSenha(senhaAtual, usuario.senhaHash)) {
+    return responder(res, 401, { erro: 'Senha atual inválida.' });
+  }
+  if (!novaSenha || typeof novaSenha !== 'string' || novaSenha.length < 8) {
+    return responder(res, 400, { erro: 'A nova senha precisa ter pelo menos 8 caracteres.' });
+  }
+  if (novaSenha === senhaAtual) {
+    return responder(res, 400, { erro: 'A nova senha precisa ser diferente da atual.' });
+  }
+
+  usuario.senhaHash = hashSenha(novaSenha);
+  usuario.versaoToken += 1; // revoga todos os tokens emitidos antes da troca
+  const token = gerarToken(
+    { sub: usuario.id, nome: usuario.nome, versao: usuario.versaoToken },
+    SEGREDO,
+  );
+  return responder(res, 200, {
+    mensagem: 'Senha alterada. Tokens anteriores foram revogados; use o token novo nesta sessão.',
+    token,
+    expiraEmSegundos: 3600,
+  });
+}
+
+/**
  * `opcoes.limitadorLogin` permite injetar um limitador nos testes
  * (ex.: com relógio falso). Sem ele, o limite vem das variáveis de
  * ambiente LOGIN_MAX_TENTATIVAS (padrão 5) e LOGIN_JANELA_MINUTOS
@@ -173,6 +226,7 @@ function criarServidor(opcoes = {}) {
       if (rota === 'POST /cadastro') return await cadastrar(req, res);
       if (rota === 'POST /login') return await entrar(req, res, limitador);
       if (rota === 'POST /logout') return sair(req, res, revogador);
+      if (rota === 'POST /alterar-senha') return await alterarSenha(req, res, revogador);
       if (rota === 'GET /perfil') return perfil(req, res, revogador);
       if (rota === 'GET /') {
         return responder(res, 200, {
@@ -181,6 +235,7 @@ function criarServidor(opcoes = {}) {
             'POST /cadastro',
             'POST /login',
             'POST /logout (Bearer token)',
+            'POST /alterar-senha (Bearer token)',
             'GET /perfil (Bearer token)',
           ],
         });
