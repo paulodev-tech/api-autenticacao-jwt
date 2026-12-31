@@ -9,6 +9,7 @@ API de cadastro e login em **Node.js puro, sem nenhuma dependência externa** �
 | `POST /cadastro` | Cria conta com nome, e-mail e senha (mínimo 8 caracteres) |
 | `POST /login` | Confere e-mail/senha e devolve um token JWT válido por 1 hora |
 | `POST /logout` | Revoga o token apresentado: ele deixa de ser aceito na hora, mesmo sem ter expirado |
+| `POST /alterar-senha` | Troca a senha (exige token válido e a senha atual) e revoga todos os tokens emitidos antes da troca; devolve um token novo para a sessão atual |
 | `GET /perfil` | Rota protegida: só responde com `Authorization: Bearer <token>` válido |
 
 ## Decisões de segurança
@@ -19,6 +20,7 @@ API de cadastro e login em **Node.js puro, sem nenhuma dependência externa** �
 - **Login não revela cadastro**: e-mail inexistente e senha errada retornam o mesmo erro 401.
 - **Proteção contra força bruta no login**: após 5 tentativas falhas dentro de 15 minutos (contando por e-mail e por IP), novas tentativas retornam **429** com header `Retry-After` indicando quantos segundos esperar. E-mails inexistentes também contam e são bloqueados, para o bloqueio não revelar quais e-mails estão cadastrados. Um login com sucesso zera o contador, e tentativas já bloqueadas não estendem o bloqueio.
 - **Logout revoga o token de verdade**: cada token carrega um `jti` único; no logout, esse `jti` entra numa lista de revogados e o token passa a ser recusado imediatamente, sem esperar a expiração de 1 hora. A entrada é descartada quando o token expiraria de qualquer forma, então a lista não cresce sem limite. Um novo login gera outro token, que funciona normalmente.
+- **Troca de senha revoga as outras sessões**: `POST /alterar-senha` exige token válido **e** a senha atual correta (um token roubado, sozinho, não troca a senha), recusa nova senha com menos de 8 caracteres ou igual à atual e, ao trocar, incrementa a versão gravada em cada token do usuário — todos os tokens emitidos antes da troca deixam de ser aceitos na hora, então nos outros dispositivos é preciso logar de novo, já com a senha nova. A resposta traz um token novo para a sessão atual continuar logada.
 - O hash da senha nunca aparece em nenhuma resposta da API.
 
 ## Como rodar
@@ -65,6 +67,13 @@ curl http://localhost:3000/perfil -H 'Authorization: Bearer COLE_O_TOKEN_AQUI'
 
 # 4. Faz logout: o token é revogado e o passo 3 passa a retornar 401
 curl -X POST http://localhost:3000/logout -H 'Authorization: Bearer SEU_TOKEN'
+
+# 5. Troca a senha (com um token válido): tokens anteriores são revogados
+#    e a resposta traz um token novo para continuar usando
+curl -X POST http://localhost:3000/alterar-senha \
+  -H 'Content-Type: application/json' \
+  -H 'Authorization: Bearer SEU_TOKEN' \
+  -d '{"senhaAtual":"senha-forte-123","novaSenha":"outra-senha-forte-456"}'
 ```
 
 ## Limitações (de propósito, para estudo)
@@ -77,7 +86,7 @@ curl -X POST http://localhost:3000/logout -H 'Authorization: Bearer SEU_TOKEN'
 
 ```
 src/auth.js     hash de senha (scrypt), geração/verificação do JWT, limitador de tentativas de login e revogador de tokens
-src/app.js      rotas HTTP: cadastro, login (com limite de tentativas), logout (revoga o token) e perfil protegido
+src/app.js      rotas HTTP: cadastro, login (com limite de tentativas), logout (revoga o token), troca de senha (revoga os tokens anteriores) e perfil protegido
 src/server.js   ponto de entrada (porta via variável PORT)
 test/auth.test.js  testes de senha, token, limitador, revogação e do fluxo completo da API
 ```
