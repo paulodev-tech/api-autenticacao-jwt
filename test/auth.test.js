@@ -292,3 +292,103 @@ test('logout sem token ou com token inválido retorna 401', async () => {
   });
   assert.equal(invalido.status, 401);
 });
+
+// Troca de senha autenticada
+async function postComToken(rota, corpo, token) {
+  const res = await fetch(base + rota, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+    },
+    body: JSON.stringify(corpo),
+  });
+  return { status: res.status, dados: await res.json() };
+}
+
+async function cadastrarELogar(email) {
+  await post('/cadastro', { nome: 'Teste', email, senha: 'exemplo-forte-123' });
+  const login = await post('/login', { email, senha: 'exemplo-forte-123' });
+  assert.equal(login.status, 200);
+  return login.dados.token;
+}
+
+test('alterar senha sem token ou com token inválido retorna 401', async () => {
+  const corpo = { senhaAtual: 'exemplo-forte-123', novaSenha: 'nova-senha-forte-456' };
+  assert.equal((await postComToken('/alterar-senha', corpo, null)).status, 401);
+  assert.equal((await postComToken('/alterar-senha', corpo, 'nao-e-um-token')).status, 401);
+});
+
+test('alterar senha com a senha atual errada retorna 401 e não troca nada', async () => {
+  const token = await cadastrarELogar('elisa@exemplo.com');
+  const resultado = await postComToken(
+    '/alterar-senha',
+    { senhaAtual: 'errado-123', novaSenha: 'nova-senha-forte-456' },
+    token,
+  );
+  assert.equal(resultado.status, 401);
+  assert.equal(resultado.dados.erro, 'Senha atual inválida.');
+
+  // A senha continua a antiga e o token continua válido.
+  assert.equal((await post('/login', { email: 'elisa@exemplo.com', senha: 'exemplo-forte-123' })).status, 200);
+  const perfil = await fetch(`${base}/perfil`, { headers: { Authorization: `Bearer ${token}` } });
+  assert.equal(perfil.status, 200);
+});
+
+test('alterar senha recusa nova senha curta ou igual à atual', async () => {
+  const token = await cadastrarELogar('fabio@exemplo.com');
+  const curta = await postComToken(
+    '/alterar-senha',
+    { senhaAtual: 'exemplo-forte-123', novaSenha: 'curta' },
+    token,
+  );
+  assert.equal(curta.status, 400);
+  assert.match(curta.dados.erro, /pelo menos 8 caracteres/);
+
+  const igual = await postComToken(
+    '/alterar-senha',
+    { senhaAtual: 'exemplo-forte-123', novaSenha: 'exemplo-forte-123' },
+    token,
+  );
+  assert.equal(igual.status, 400);
+  assert.match(igual.dados.erro, /diferente da atual/);
+});
+
+test('troca de senha revoga os tokens anteriores e só a senha nova loga', async () => {
+  const tokenAtual = await cadastrarELogar('gabi@exemplo.com');
+  // Segundo login simula outro dispositivo logado com a mesma conta.
+  const outroLogin = await post('/login', { email: 'gabi@exemplo.com', senha: 'exemplo-forte-123' });
+  const tokenOutroDispositivo = outroLogin.dados.token;
+
+  const troca = await postComToken(
+    '/alterar-senha',
+    { senhaAtual: 'exemplo-forte-123', novaSenha: 'nova-senha-forte-456' },
+    tokenAtual,
+  );
+  assert.equal(troca.status, 200);
+  assert.ok(troca.dados.token, 'resposta traz token novo para a sessão atual');
+  assert.ok(!JSON.stringify(troca.dados).includes('nova-senha-forte-456'), 'senha nova não vaza na resposta');
+
+  for (const tokenVelho of [tokenAtual, tokenOutroDispositivo]) {
+    const perfil = await fetch(`${base}/perfil`, {
+      headers: { Authorization: `Bearer ${tokenVelho}` },
+    });
+    assert.equal(perfil.status, 401, 'token emitido antes da troca é revogado');
+  }
+
+  const perfilNovo = await fetch(`${base}/perfil`, {
+    headers: { Authorization: `Bearer ${troca.dados.token}` },
+  });
+  assert.equal(perfilNovo.status, 200, 'token novo da sessão atual funciona');
+
+  assert.equal(
+    (await post('/login', { email: 'gabi@exemplo.com', senha: 'exemplo-forte-123' })).status,
+    401,
+    'senha antiga não loga mais',
+  );
+  assert.equal(
+    (await post('/login', { email: 'gabi@exemplo.com', senha: 'nova-senha-forte-456' })).status,
+    200,
+    'senha nova loga',
+  );
+});
