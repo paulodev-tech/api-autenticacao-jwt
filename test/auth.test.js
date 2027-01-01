@@ -9,6 +9,7 @@ const {
   verificarToken,
   criarLimitadorLogin,
   criarRevogadorTokens,
+  criarGerenciadorRefresh,
 } = require('../src/auth');
 const { criarServidor } = require('../src/app');
 
@@ -390,5 +391,113 @@ test('troca de senha revoga os tokens anteriores e só a senha nova loga', async
     (await post('/login', { email: 'gabi@exemplo.com', senha: 'nova-senha-forte-456' })).status,
     200,
     'senha nova loga',
+  );
+});
+
+// Refresh token com rotação e detecção de reuso
+test('gerenciador de refresh rotaciona, detecta reuso e expira', () => {
+  let agoraMs = 0;
+  const gerenciador = criarGerenciadorRefresh({ validadeMs: 60_000, agora: () => agoraMs });
+
+  const primeiro = gerenciador.emitir('usuario-1');
+  assert.equal(primeiro.expiraEmSegundos, 60);
+  assert.ok(primeiro.token.length >= 40, 'refresh é um valor opaco longo e aleatório');
+
+  const rotacao = gerenciador.rotacionar(primeiro.token);
+  assert.equal(rotacao.usuarioId, 'usuario-1');
+  assert.notEqual(rotacao.token, primeiro.token, 'rotação entrega um refresh novo');
+
+  // Reapresentar o refresh já usado é sinal de roubo: a família
+  // inteira cai, inclusive o substituto legítimo.
+  assert.equal(gerenciador.rotacionar(primeiro.token), null, 'reuso é recusado');
+  assert.equal(gerenciador.rotacionar(rotacao.token), null, 'família revogada após o reuso');
+
+  // Refresh desconhecido ou expirado também é recusado.
+  assert.equal(gerenciador.rotacionar('nao-existe'), null);
+  const segundo = gerenciador.emitir('usuario-1');
+  agoraMs += 60_001;
+  assert.equal(gerenciador.rotacionar(segundo.token), null, 'refresh expirado não renova');
+});
+
+test('login entrega refresh e POST /refresh renova a sessão sem senha', async () => {
+  await post('/cadastro', { nome: 'Heitor', email: 'heitor@exemplo.com', senha: 'exemplo-forte-123' });
+  const login = await post('/login', { email: 'heitor@exemplo.com', senha: 'exemplo-forte-123' });
+  assert.equal(login.status, 200);
+  assert.ok(login.dados.refreshToken, 'login entrega refresh token');
+  assert.equal(login.dados.refreshExpiraEmSegundos, 7 * 24 * 60 * 60);
+
+  const renovacao = await post('/refresh', { refreshToken: login.dados.refreshToken });
+  assert.equal(renovacao.status, 200);
+  assert.ok(renovacao.dados.token, 'renovação entrega token de acesso novo');
+  assert.notEqual(renovacao.dados.refreshToken, login.dados.refreshToken, 'refresh rotaciona');
+
+  const perfil = await fetch(`${base}/perfil`, {
+    headers: { Authorization: `Bearer ${renovacao.dados.token}` },
+  });
+  assert.equal(perfil.status, 200, 'token de acesso renovado funciona');
+
+  assert.equal((await post('/refresh', { refreshToken: 'inventado' })).status, 401);
+  assert.equal((await post('/refresh', {})).status, 401, 'sem refreshToken também é 401');
+});
+
+test('reutilizar refresh já rotacionado revoga a família inteira', async () => {
+  await post('/cadastro', { nome: 'Iris', email: 'iris@exemplo.com', senha: 'exemplo-forte-123' });
+  const login = await post('/login', { email: 'iris@exemplo.com', senha: 'exemplo-forte-123' });
+
+  const renovacao = await post('/refresh', { refreshToken: login.dados.refreshToken });
+  assert.equal(renovacao.status, 200);
+
+  // O refresh antigo aparece de novo (ex.: cópia roubada): 401 e o
+  // substituto legítimo também deixa de valer.
+  assert.equal((await post('/refresh', { refreshToken: login.dados.refreshToken })).status, 401);
+  assert.equal(
+    (await post('/refresh', { refreshToken: renovacao.dados.refreshToken })).status,
+    401,
+    'família revogada: é preciso logar de novo',
+  );
+
+  const novoLogin = await post('/login', { email: 'iris@exemplo.com', senha: 'exemplo-forte-123' });
+  assert.equal(novoLogin.status, 200);
+  assert.equal((await post('/refresh', { refreshToken: novoLogin.dados.refreshToken })).status, 200);
+});
+
+test('logout com refreshToken revoga a sessão inteira', async () => {
+  await post('/cadastro', { nome: 'Joao', email: 'joao@exemplo.com', senha: 'exemplo-forte-123' });
+  const login = await post('/login', { email: 'joao@exemplo.com', senha: 'exemplo-forte-123' });
+
+  const logout = await postComToken('/logout', { refreshToken: login.dados.refreshToken }, login.dados.token);
+  assert.equal(logout.status, 200);
+
+  assert.equal(
+    (await post('/refresh', { refreshToken: login.dados.refreshToken })).status,
+    401,
+    'refresh não renasce depois do logout',
+  );
+});
+
+test('troca de senha revoga os refresh anteriores e entrega um novo', async () => {
+  await post('/cadastro', { nome: 'Karla', email: 'karla@exemplo.com', senha: 'exemplo-forte-123' });
+  const login = await post('/login', { email: 'karla@exemplo.com', senha: 'exemplo-forte-123' });
+  const outroLogin = await post('/login', { email: 'karla@exemplo.com', senha: 'exemplo-forte-123' });
+
+  const troca = await postComToken(
+    '/alterar-senha',
+    { senhaAtual: 'exemplo-forte-123', novaSenha: 'nova-senha-forte-456' },
+    login.dados.token,
+  );
+  assert.equal(troca.status, 200);
+  assert.ok(troca.dados.refreshToken, 'resposta traz refresh novo para a sessão atual');
+
+  for (const refreshVelho of [login.dados.refreshToken, outroLogin.dados.refreshToken]) {
+    assert.equal(
+      (await post('/refresh', { refreshToken: refreshVelho })).status,
+      401,
+      'refresh de antes da troca é revogado',
+    );
+  }
+  assert.equal(
+    (await post('/refresh', { refreshToken: troca.dados.refreshToken })).status,
+    200,
+    'refresh novo da sessão atual funciona',
   );
 });
