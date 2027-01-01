@@ -184,6 +184,96 @@ function criarRevogadorTokens({ agora = () => Date.now() } = {}) {
   };
 }
 
+/**
+ * Gerenciador de refresh tokens (sessão longa sem senha de novo).
+ *
+ * O token de acesso (JWT) dura 1 hora; o refresh token é um valor
+ * opaco aleatório de 32 bytes, válido por 7 dias, que troca por um
+ * par novo (acesso + refresh) em POST /refresh. Só o hash SHA-256
+ * dele é guardado: vazar a memória/banco não entrega refresh válido.
+ *
+ * Rotação com detecção de reuso: cada refresh só pode ser usado uma
+ * vez. Os já usados ficam guardados até expirar; se um deles voltar
+ * a ser apresentado, é sinal de roubo (o dono legítimo já teria o
+ * substituto), então a família inteira — todos os refresh gerados a
+ * partir do mesmo login — é revogada e é preciso logar de novo.
+ *
+ * `agora` é injetável para os testes controlarem o relógio. O estado
+ * fica em memória, como o resto do projeto.
+ */
+function criarGerenciadorRefresh({ validadeMs = 7 * 24 * 60 * 60 * 1000, agora = () => Date.now() } = {}) {
+  const registros = new Map(); // hash do refresh -> { usuarioId, familiaId, expiraEmMs, usadoEmMs }
+
+  function hashRefresh(token) {
+    return crypto.createHash('sha256').update(String(token)).digest('hex');
+  }
+
+  function limparExpirados() {
+    const instante = agora();
+    for (const [hash, registro] of registros) {
+      if (registro.expiraEmMs <= instante) registros.delete(hash);
+    }
+  }
+
+  function emitir(usuarioId, familiaId = crypto.randomUUID()) {
+    limparExpirados();
+    const token = crypto.randomBytes(32).toString('base64url');
+    registros.set(hashRefresh(token), {
+      usuarioId,
+      familiaId,
+      expiraEmMs: agora() + validadeMs,
+      usadoEmMs: null,
+    });
+    return { token, expiraEmSegundos: Math.floor(validadeMs / 1000) };
+  }
+
+  function revogarFamilia(familiaId) {
+    for (const [hash, registro] of registros) {
+      if (registro.familiaId === familiaId) registros.delete(hash);
+    }
+  }
+
+  return {
+    emitir,
+
+    /**
+     * Troca um refresh válido por um novo da mesma família (rotação).
+     * Retorna { usuarioId, token, expiraEmSegundos } ou null se o
+     * refresh for desconhecido, expirado ou já usado — neste último
+     * caso, revoga a família inteira por suspeita de roubo.
+     */
+    rotacionar(token) {
+      if (!token || typeof token !== 'string') return null;
+      limparExpirados();
+      const registro = registros.get(hashRefresh(token));
+      if (!registro) return null;
+      if (registro.usadoEmMs !== null) {
+        revogarFamilia(registro.familiaId);
+        return null;
+      }
+      registro.usadoEmMs = agora();
+      const novo = emitir(registro.usuarioId, registro.familiaId);
+      return { usuarioId: registro.usuarioId, ...novo };
+    },
+
+    /** Revoga a família do refresh apresentado (logout). */
+    revogar(token) {
+      if (!token || typeof token !== 'string') return false;
+      const registro = registros.get(hashRefresh(token));
+      if (!registro) return false;
+      revogarFamilia(registro.familiaId);
+      return true;
+    },
+
+    /** Revoga todos os refresh do usuário (troca de senha). */
+    revogarDoUsuario(usuarioId) {
+      for (const [hash, registro] of registros) {
+        if (registro.usuarioId === usuarioId) registros.delete(hash);
+      }
+    },
+  };
+}
+
 module.exports = {
   hashSenha,
   verificarSenha,
@@ -191,4 +281,5 @@ module.exports = {
   verificarToken,
   criarLimitadorLogin,
   criarRevogadorTokens,
+  criarGerenciadorRefresh,
 };

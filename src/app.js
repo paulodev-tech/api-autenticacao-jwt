@@ -9,6 +9,7 @@ const {
   verificarToken,
   criarLimitadorLogin,
   criarRevogadorTokens,
+  criarGerenciadorRefresh,
 } = require('./auth');
 
 const SEGREDO = process.env.JWT_SECRET || 'segredo-de-desenvolvimento-troque-em-producao';
@@ -80,7 +81,26 @@ async function cadastrar(req, res) {
   return responder(res, 201, { id: usuario.id, nome: usuario.nome, email: usuario.email });
 }
 
-async function entrar(req, res, limitador) {
+/**
+ * Monta a resposta de sessão: token de acesso (JWT, 1 hora) + refresh
+ * token opaco (7 dias), que renova a sessão em POST /refresh sem
+ * pedir a senha de novo.
+ */
+function emitirSessao(usuario, gerenciadorRefresh) {
+  const token = gerarToken(
+    { sub: usuario.id, nome: usuario.nome, versao: usuario.versaoToken },
+    SEGREDO,
+  );
+  const refresh = gerenciadorRefresh.emitir(usuario.id);
+  return {
+    token,
+    expiraEmSegundos: 3600,
+    refreshToken: refresh.token,
+    refreshExpiraEmSegundos: refresh.expiraEmSegundos,
+  };
+}
+
+async function entrar(req, res, limitador, gerenciadorRefresh) {
   const { email, senha } = await lerCorpo(req);
   const emailNormalizado = typeof email === 'string' ? email.trim().toLowerCase() : '';
   const chaveEmail = emailNormalizado ? `email:${emailNormalizado}` : null;
@@ -114,11 +134,35 @@ async function entrar(req, res, limitador) {
     return responder(res, 401, { erro: 'E-mail ou senha inválidos.' });
   }
   limitador.registrarSucesso(chaves);
+  return responder(res, 200, emitirSessao(usuario, gerenciadorRefresh));
+}
+
+/**
+ * Renovação de sessão: troca o refresh token por um par novo
+ * (acesso + refresh), sem pedir a senha. O refresh apresentado é
+ * queimado na troca (rotação); apresentá-lo de novo é tratado como
+ * roubo e revoga a família inteira (ver criarGerenciadorRefresh).
+ * Refresh desconhecido, expirado ou reutilizado retorna o mesmo 401.
+ */
+async function renovar(req, res, gerenciadorRefresh) {
+  const { refreshToken } = await lerCorpo(req);
+  const rotacao = gerenciadorRefresh.rotacionar(refreshToken);
+  const usuario = rotacao
+    ? [...usuarios.values()].find((u) => u.id === rotacao.usuarioId)
+    : undefined;
+  if (!rotacao || !usuario) {
+    return responder(res, 401, { erro: 'Refresh token inválido, expirado ou já utilizado.' });
+  }
   const token = gerarToken(
     { sub: usuario.id, nome: usuario.nome, versao: usuario.versaoToken },
     SEGREDO,
   );
-  return responder(res, 200, { token, expiraEmSegundos: 3600 });
+  return responder(res, 200, {
+    token,
+    expiraEmSegundos: 3600,
+    refreshToken: rotacao.token,
+    refreshExpiraEmSegundos: rotacao.expiraEmSegundos,
+  });
 }
 
 /**
@@ -148,10 +192,12 @@ function perfil(req, res, revogador) {
 
 /**
  * Logout: revoga o token apresentado, que deixa de ser aceito na hora,
- * mesmo sem ter expirado. Um novo login gera outro token (outro jti),
- * que funciona normalmente.
+ * mesmo sem ter expirado. Se o corpo trouxer o refreshToken da sessão,
+ * a família dele também é revogada, para a sessão não renascer em
+ * POST /refresh. Um novo login gera outro token (outro jti), que
+ * funciona normalmente.
  */
-function sair(req, res, revogador) {
+async function sair(req, res, revogador, gerenciadorRefresh) {
   const autenticacao = autenticar(req, revogador);
   if (!autenticacao) {
     return responder(res, 401, { erro: 'Token ausente, inválido, expirado ou revogado.' });
@@ -160,7 +206,9 @@ function sair(req, res, revogador) {
   if (!payload.jti) {
     return responder(res, 400, { erro: 'Token sem identificador (jti) não pode ser revogado.' });
   }
+  const { refreshToken } = await lerCorpo(req).catch(() => ({}));
   revogador.revogar(payload.jti, payload.exp);
+  if (refreshToken) gerenciadorRefresh.revogar(refreshToken);
   return responder(res, 200, { mensagem: 'Logout realizado. O token foi revogado.' });
 }
 
@@ -177,7 +225,7 @@ function sair(req, res, revogador) {
  * versão nova) para a sessão atual continuar logada; nos outros
  * dispositivos é preciso logar de novo, já com a senha nova.
  */
-async function alterarSenha(req, res, revogador) {
+async function alterarSenha(req, res, revogador, gerenciadorRefresh) {
   const autenticacao = autenticar(req, revogador);
   if (!autenticacao) {
     return responder(res, 401, { erro: 'Token ausente, inválido, expirado ou revogado.' });
@@ -197,14 +245,10 @@ async function alterarSenha(req, res, revogador) {
 
   usuario.senhaHash = hashSenha(novaSenha);
   usuario.versaoToken += 1; // revoga todos os tokens emitidos antes da troca
-  const token = gerarToken(
-    { sub: usuario.id, nome: usuario.nome, versao: usuario.versaoToken },
-    SEGREDO,
-  );
+  gerenciadorRefresh.revogarDoUsuario(usuario.id); // e todos os refresh, de qualquer dispositivo
   return responder(res, 200, {
     mensagem: 'Senha alterada. Tokens anteriores foram revogados; use o token novo nesta sessão.',
-    token,
-    expiraEmSegundos: 3600,
+    ...emitirSessao(usuario, gerenciadorRefresh),
   });
 }
 
@@ -212,7 +256,8 @@ async function alterarSenha(req, res, revogador) {
  * `opcoes.limitadorLogin` permite injetar um limitador nos testes
  * (ex.: com relógio falso). Sem ele, o limite vem das variáveis de
  * ambiente LOGIN_MAX_TENTATIVAS (padrão 5) e LOGIN_JANELA_MINUTOS
- * (padrão 15). `opcoes.revogadorTokens` injeta o revogador do logout.
+ * (padrão 15). `opcoes.revogadorTokens` injeta o revogador do logout
+ * e `opcoes.gerenciadorRefresh` o gerenciador de refresh tokens.
  */
 function criarServidor(opcoes = {}) {
   const limitador = opcoes.limitadorLogin || criarLimitadorLogin({
@@ -220,13 +265,15 @@ function criarServidor(opcoes = {}) {
     janelaMs: inteiroPositivo(process.env.LOGIN_JANELA_MINUTOS, 15) * 60 * 1000,
   });
   const revogador = opcoes.revogadorTokens || criarRevogadorTokens();
+  const gerenciadorRefresh = opcoes.gerenciadorRefresh || criarGerenciadorRefresh();
   return http.createServer(async (req, res) => {
     try {
       const rota = `${req.method} ${req.url.split('?')[0]}`;
       if (rota === 'POST /cadastro') return await cadastrar(req, res);
-      if (rota === 'POST /login') return await entrar(req, res, limitador);
-      if (rota === 'POST /logout') return sair(req, res, revogador);
-      if (rota === 'POST /alterar-senha') return await alterarSenha(req, res, revogador);
+      if (rota === 'POST /login') return await entrar(req, res, limitador, gerenciadorRefresh);
+      if (rota === 'POST /refresh') return await renovar(req, res, gerenciadorRefresh);
+      if (rota === 'POST /logout') return await sair(req, res, revogador, gerenciadorRefresh);
+      if (rota === 'POST /alterar-senha') return await alterarSenha(req, res, revogador, gerenciadorRefresh);
       if (rota === 'GET /perfil') return perfil(req, res, revogador);
       if (rota === 'GET /') {
         return responder(res, 200, {
@@ -234,6 +281,7 @@ function criarServidor(opcoes = {}) {
           rotas: [
             'POST /cadastro',
             'POST /login',
+            'POST /refresh',
             'POST /logout (Bearer token)',
             'POST /alterar-senha (Bearer token)',
             'GET /perfil (Bearer token)',
